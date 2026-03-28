@@ -40,7 +40,7 @@ import tf_transformations
 # messages
 from std_msgs.msg import String, Header, Float32MultiArray
 from sensor_msgs.msg import LaserScan
-from visualization_msgs.msg import Marker
+from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point, Pose, PoseStamped, PoseArray, Quaternion, PolygonStamped, Polygon, Point32, PoseWithCovarianceStamped, PointStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from nav_msgs.srv import GetMap
@@ -163,6 +163,12 @@ class ParticleFiler(Node):
         self.pub_fake_scan = self.create_publisher(LaserScan, '/pf/viz/fake_scan', 1)
         self.rect_pub = self.create_publisher(PolygonStamped, '/pf/viz/poly1', 1)
 
+        # debug visualization publishers
+        self.neff_pub = self.create_publisher(Marker, '/pf/viz/neff', 1)
+        self.weighted_particle_pub = self.create_publisher(MarkerArray, '/pf/viz/weighted_particles', 1)
+        self.scan_error_pub = self.create_publisher(Marker, '/pf/viz/scan_error_stats', 1)
+        self.cov_pub = self.create_publisher(Marker, '/pf/viz/covariance', 1)
+
         if self.PUBLISH_ODOM:
             self.odom_pub = self.create_publisher(Odometry, '/pf/pose/odom', 1)
 
@@ -208,8 +214,12 @@ class ParticleFiler(Node):
         self.map_info = map_msg.info
 
         oMap = range_libc.PyOMap(map_msg)
-        self.MAX_RANGE_PX = int(self.MAX_RANGE_METERS / self.map_info.resolution)
-
+        if self.map_info.resolution <= 0.0:
+            self.get_logger().warn("Waiting for valid map resolution...")
+            self.MAX_RANGE_PX = 100 # Fallback value to prevent crash
+        else:
+            self.MAX_RANGE_PX = int(self.MAX_RANGE_METERS / self.map_info.resolution)
+            
         # initialize range method
         self.get_logger().info('Initializing range method: ' + self.WHICH_RM)
         if self.WHICH_RM == 'bl':
@@ -298,13 +308,134 @@ class ParticleFiler(Node):
             else:
                 self.publish_particles(self.particles)
 
-        if self.pub_fake_scan.get_subscription_count() > 0 and isinstance(self.ranges, np.ndarray):
-            # generate the scan from the point of view of the inferred position for visualization
+        # Compute viz_ranges if fake_scan or scan_error needs it
+        need_viz_ranges = (
+            (self.pub_fake_scan.get_subscription_count() > 0 or
+             self.scan_error_pub.get_subscription_count() > 0)
+            and isinstance(self.ranges, np.ndarray)
+        )
+        if need_viz_ranges:
             self.viz_queries[:,0] = self.inferred_pose[0]
             self.viz_queries[:,1] = self.inferred_pose[1]
             self.viz_queries[:,2] = self.downsampled_angles + self.inferred_pose[2]
             self.range_method.calc_range_many(self.viz_queries, self.viz_ranges)
-            self.publish_scan(self.downsampled_angles, self.viz_ranges)
+            if self.pub_fake_scan.get_subscription_count() > 0:
+                self.publish_scan(self.downsampled_angles, self.viz_ranges)
+
+        # --- Debug visualization: Neff (effective particle count) ---
+        if self.neff_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
+            neff = 1.0 / np.sum(self.weights ** 2)
+            ratio = neff / self.MAX_PARTICLES
+            marker = Marker()
+            marker.header.stamp = self.get_clock().now().to_msg()
+            marker.header.frame_id = '/map'
+            marker.type = Marker.TEXT_VIEW_FACING
+            marker.action = Marker.ADD
+            marker.ns = 'neff'
+            marker.id = 0
+            marker.pose.position.x = float(self.inferred_pose[0])
+            marker.pose.position.y = float(self.inferred_pose[1])
+            marker.pose.position.z = 1.0
+            marker.scale.z = 0.3
+            marker.color.r = float(1.0 - ratio)
+            marker.color.g = float(ratio)
+            marker.color.b = 0.0
+            marker.color.a = 1.0
+            marker.text = f'Neff: {int(neff)}/{self.MAX_PARTICLES} ({ratio:.0%})'
+            self.neff_pub.publish(marker)
+
+        # --- Debug visualization: weighted particles (color by weight) ---
+        if self.weighted_particle_pub.get_subscription_count() > 0:
+            n_viz = min(self.MAX_VIZ_PARTICLES, self.MAX_PARTICLES)
+            indices = np.random.choice(self.particle_indices, n_viz, p=self.weights)
+            viz_particles = self.particles[indices]
+            viz_weights = self.weights[indices]
+            w_min, w_max = viz_weights.min(), viz_weights.max()
+            if w_max > w_min:
+                w_norm = (viz_weights - w_min) / (w_max - w_min)
+            else:
+                w_norm = np.ones(n_viz) * 0.5
+            ma = MarkerArray()
+            now_stamp = self.get_clock().now().to_msg()
+            for i in range(n_viz):
+                m = Marker()
+                m.header.stamp = now_stamp
+                m.header.frame_id = '/map'
+                m.type = Marker.ARROW
+                m.action = Marker.ADD
+                m.ns = 'weighted_particles'
+                m.id = i
+                m.pose.position.x = float(viz_particles[i, 0])
+                m.pose.position.y = float(viz_particles[i, 1])
+                m.pose.orientation = Utils.angle_to_quaternion(float(viz_particles[i, 2]))
+                m.scale.x = 0.15
+                m.scale.y = 0.03
+                m.scale.z = 0.03
+                m.color.r = float(w_norm[i])
+                m.color.b = float(1.0 - w_norm[i])
+                m.color.g = 0.0
+                m.color.a = 0.8
+                m.lifetime.nanosec = 200000000
+                ma.markers.append(m)
+            self.weighted_particle_pub.publish(ma)
+
+        # --- Debug visualization: scan error stats ---
+        if self.scan_error_pub.get_subscription_count() > 0 and need_viz_ranges and isinstance(self.inferred_pose, np.ndarray):
+            actual = np.array(self.downsampled_ranges, dtype=np.float32)
+            expected = np.array(self.viz_ranges, dtype=np.float32)
+            valid = (actual > 0.01) & (actual < self.MAX_RANGE_METERS)
+            if np.any(valid):
+                errors = np.abs(actual[valid] - expected[valid])
+                mean_err = float(np.mean(errors))
+                max_err = float(np.max(errors))
+                pct_large = float(np.sum(errors > 0.5) / np.sum(valid) * 100)
+            else:
+                mean_err = max_err = pct_large = 0.0
+            marker = Marker()
+            marker.header.stamp = self.get_clock().now().to_msg()
+            marker.header.frame_id = '/map'
+            marker.type = Marker.TEXT_VIEW_FACING
+            marker.action = Marker.ADD
+            marker.ns = 'scan_error'
+            marker.id = 0
+            marker.pose.position.x = float(self.inferred_pose[0])
+            marker.pose.position.y = float(self.inferred_pose[1])
+            marker.pose.position.z = 1.5
+            marker.scale.z = 0.25
+            marker.color.r = float(min(1.0, mean_err / 0.5))
+            marker.color.g = float(max(0.0, 1.0 - mean_err / 0.5))
+            marker.color.b = 0.0
+            marker.color.a = 1.0
+            marker.text = f'Scan err: {mean_err:.2f}m avg, {max_err:.2f}m max\n{pct_large:.0f}% rays >0.5m off'
+            self.scan_error_pub.publish(marker)
+
+        # --- Debug visualization: covariance ellipse ---
+        if self.cov_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
+            cov = np.cov(self.particles[:, :2], rowvar=False, ddof=0, aweights=self.weights)
+            eigenvalues, eigenvectors = np.linalg.eigh(cov)
+            sx = 2.0 * np.sqrt(max(eigenvalues[0], 1e-6))
+            sy = 2.0 * np.sqrt(max(eigenvalues[1], 1e-6))
+            angle = np.arctan2(eigenvectors[1, 1], eigenvectors[0, 1])
+            marker = Marker()
+            marker.header.stamp = self.get_clock().now().to_msg()
+            marker.header.frame_id = '/map'
+            marker.type = Marker.CYLINDER
+            marker.action = Marker.ADD
+            marker.ns = 'covariance'
+            marker.id = 0
+            marker.pose.position.x = float(self.inferred_pose[0])
+            marker.pose.position.y = float(self.inferred_pose[1])
+            marker.pose.position.z = -0.05
+            marker.pose.orientation = Utils.angle_to_quaternion(float(angle))
+            marker.scale.x = float(sx)
+            marker.scale.y = float(sy)
+            marker.scale.z = 0.01
+            spread = sx * sy
+            marker.color.r = float(min(1.0, spread / 2.0))
+            marker.color.g = 0.5
+            marker.color.b = 1.0
+            marker.color.a = 0.4
+            self.cov_pub.publish(marker)
 
     def publish_particles(self, particles):
         # publish the given particles as a PoseArray object
@@ -319,13 +450,29 @@ class ParticleFiler(Node):
         ls = LaserScan()
         ls.header.stamp = self.last_stamp
         ls.header.frame_id = '/laser'
-        ls.angle_min = np.min(angles)
-        ls.angle_max = np.max(angles)
-        ls.angle_increment = np.abs(angles[0] - angles[1])
-        ls.range_min = 0
-        ls.range_max = np.max(ranges)
-        ls.ranges = ranges
+        ls.angle_min = float(np.min(angles))
+        ls.angle_max = float(np.max(angles))
+        ls.angle_increment = float(np.abs(angles[0] - angles[1]))
+        ls.time_increment = 0.0
+        ls.scan_time = 0.1
+        ls.range_min = 0.0
+        
+        # Clean the ranges data - ensure all values are valid floats
+        clean_ranges = []
+        for r in ranges:
+            # Check for None, NaN, or inf
+            if r is None or np.isnan(r) or np.isinf(r):
+                clean_ranges.append(0.0)  # Set invalid ranges to 0
+            else:
+                clean_ranges.append(float(r))  # Ensure it's a float
+        
+        ls.range_max = float(np.max(clean_ranges)) if clean_ranges else 100.0
+        ls.ranges = clean_ranges
+        ls.intensities = []  # Add empty intensities list
+        
+        # THIS LINE MUST BE INSIDE THE METHOD (at the same indentation level as the code above)
         self.pub_fake_scan.publish(ls)
+        
 
     def lidarCB(self, msg):
         '''
@@ -364,7 +511,7 @@ class ParticleFiler(Node):
             delta = np.array([position - self.last_pose[0:2]]).transpose()
             local_delta = (rot*delta).transpose()
             
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            self.odometry_data += np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
@@ -493,9 +640,17 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+
+        # Scale noise with motion magnitude to prevent particle starvation at high speed
+        # Add minimum noise floor so particles maintain diversity even at low odom deltas
+        linear_mag = max(np.sqrt(action[0]**2 + action[1]**2), 0.02)
+        angular_mag = max(abs(action[2]), 0.02)
+        noise_x = max(self.MOTION_DISPERSION_X * linear_mag, 0.05)
+        noise_y = max(self.MOTION_DISPERSION_Y * linear_mag, 0.03)
+        noise_t = max(self.MOTION_DISPERSION_THETA * angular_mag, 0.02)
+        proposal_dist[:,0] += np.random.normal(loc=0.0, scale=noise_x, size=self.MAX_PARTICLES)
+        proposal_dist[:,1] += np.random.normal(loc=0.0, scale=noise_y, size=self.MAX_PARTICLES)
+        proposal_dist[:,2] += np.random.normal(loc=0.0, scale=noise_t, size=self.MAX_PARTICLES)
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -606,6 +761,7 @@ class ParticleFiler(Node):
         Performs one step of Monte Carlo Localization.
             1. resample particle distribution to form the proposal distribution
             2. apply the motion model
+            2.5 inject random particles to prevent depletion over many laps
             3. apply the sensor model
             4. normalize particle weights
 
@@ -621,6 +777,17 @@ class ParticleFiler(Node):
 
         # compute the motion model to update the proposal distribution
         self.motion_model(proposal_distribution, a)
+
+        # inject random particles around current estimate to prevent particle depletion
+        # without this, after many resampling cycles all particles become copies of
+        # a few ancestors and the filter can never recover from drift
+        n_inject = max(1, int(self.MAX_PARTICLES * 0.02))  # 2% of particles
+        inject_indices = np.random.choice(self.MAX_PARTICLES, n_inject, replace=False)
+        if isinstance(self.inferred_pose, np.ndarray):
+            proposal_distribution[inject_indices, 0] = self.inferred_pose[0] + np.random.normal(0, 0.3, n_inject)
+            proposal_distribution[inject_indices, 1] = self.inferred_pose[1] + np.random.normal(0, 0.3, n_inject)
+            proposal_distribution[inject_indices, 2] = self.inferred_pose[2] + np.random.normal(0, 0.2, n_inject)
+
         if self.SHOW_FINE_TIMING:
             t_motion = time.time()
 
@@ -644,7 +811,14 @@ class ParticleFiler(Node):
     
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        # Use circular mean for theta to handle ±π wraparound correctly
+        x = np.dot(self.particles[:,0], self.weights)
+        y = np.dot(self.particles[:,1], self.weights)
+        theta = np.arctan2(
+            np.dot(np.sin(self.particles[:,2]), self.weights),
+            np.dot(np.cos(self.particles[:,2]), self.weights)
+        )
+        return np.array([x, y, theta])
 
     def update(self):
         '''

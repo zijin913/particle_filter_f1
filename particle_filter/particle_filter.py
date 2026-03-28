@@ -34,7 +34,7 @@ from particle_filter import utils as Utils
 # TF
 # import tf.transformations
 # import tf
-from tf2_ros import TransformBroadcaster
+from tf2_ros import TransformBroadcaster, Buffer, TransformListener
 import tf_transformations
 
 # messages
@@ -168,6 +168,8 @@ class ParticleFiler(Node):
 
         # these topics are for coordinate space things
         self.pub_tf = TransformBroadcaster(self)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # these topics are to receive data from the racecar
         self.laser_sub = self.create_subscription(
@@ -236,40 +238,81 @@ class ParticleFiler(Node):
         self.map_initialized = True
 
     def publish_tf(self, pose, stamp=None):
-        ''' Publish a tf for the car. This tells ROS where the car is with respect to the map. '''
+        ''' Publish map->odom transform so TF chain is: map -> odom -> base_link -> laser '''
         if stamp == None:
             stamp = self.get_clock().now().to_msg()
 
+        # T_map_base: the particle filter's estimate of base_link in map frame
+        q_map_base = tf_transformations.quaternion_from_euler(0., 0., pose[2])
+
+        # Look up T_odom_base from TF (published by VESC driver)
+        try:
+            tf_odom_base = self.tf_buffer.lookup_transform('odom', 'base_link', rclpy.time.Time())
+        except Exception:
+            # TF not ready yet, fall back to publishing map->base_link directly
+            t = TransformStamped()
+            t.header.stamp = stamp
+            t.header.frame_id = 'map'
+            t.child_frame_id = 'base_link'
+            t.transform.translation.x = pose[0]
+            t.transform.translation.y = pose[1]
+            t.transform.translation.z = 0.0
+            t.transform.rotation.x = q_map_base[0]
+            t.transform.rotation.y = q_map_base[1]
+            t.transform.rotation.z = q_map_base[2]
+            t.transform.rotation.w = q_map_base[3]
+            self.pub_tf.sendTransform(t)
+            if self.PUBLISH_ODOM:
+                self._publish_odom(pose, stamp)
+            return
+
+        # Compute map->odom = T_map_base * inv(T_odom_base)
+        # T_odom_base as quaternion and translation
+        ob = tf_odom_base.transform
+        q_odom_base = [ob.rotation.x, ob.rotation.y, ob.rotation.z, ob.rotation.w]
+        t_odom_base = [ob.translation.x, ob.translation.y, ob.translation.z]
+
+        # Build 4x4 matrices
+        T_map_base = tf_transformations.quaternion_matrix(q_map_base)
+        T_map_base[0, 3] = pose[0]
+        T_map_base[1, 3] = pose[1]
+
+        T_odom_base = tf_transformations.quaternion_matrix(q_odom_base)
+        T_odom_base[0, 3] = t_odom_base[0]
+        T_odom_base[1, 3] = t_odom_base[1]
+        T_odom_base[2, 3] = t_odom_base[2]
+
+        # map->odom = map->base * inv(odom->base)
+        T_map_odom = T_map_base @ np.linalg.inv(T_odom_base)
+        q_map_odom = tf_transformations.quaternion_from_matrix(T_map_odom)
+
         t = TransformStamped()
-        # header
         t.header.stamp = stamp
-        t.header.frame_id = '/map'
-        t.child_frame_id = '/laser'
-        # translation
-        t.transform.translation.x = pose[0]
-        t.transform.translation.y = pose[1]
+        t.header.frame_id = 'map'
+        t.child_frame_id = 'odom'
+        t.transform.translation.x = T_map_odom[0, 3]
+        t.transform.translation.y = T_map_odom[1, 3]
         t.transform.translation.z = 0.0
-        q = tf_transformations.quaternion_from_euler(0., 0., pose[2])
-        # rotation
-        t.transform.rotation.x = q[0]
-        t.transform.rotation.y = q[1]
-        t.transform.rotation.z = q[2]
-        t.transform.rotation.w = q[3]
+        t.transform.rotation.x = q_map_odom[0]
+        t.transform.rotation.y = q_map_odom[1]
+        t.transform.rotation.z = q_map_odom[2]
+        t.transform.rotation.w = q_map_odom[3]
         self.pub_tf.sendTransform(t)
-        # also publish odometry to facilitate getting the localization pose
         if self.PUBLISH_ODOM:
-            odom = Odometry()
-            odom.header.stamp = self.get_clock().now().to_msg()
-            odom.header.frame_id = '/map'
-            odom.pose.pose.position.x = pose[0]
-            odom.pose.pose.position.y = pose[1]
-            odom.pose.pose.orientation = Utils.angle_to_quaternion(pose[2])
-            cov_mat = np.cov(self.particles, rowvar=False, ddof=0, aweights=self.weights).flatten()
-            odom.pose.covariance[:cov_mat.shape[0]] = cov_mat
-            odom.twist.twist.linear.x = self.current_speed
-            self.odom_pub.publish(odom)
-        
+            self._publish_odom(pose, stamp)
         return
+
+    def _publish_odom(self, pose, stamp):
+        odom = Odometry()
+        odom.header.stamp = stamp
+        odom.header.frame_id = 'map'
+        odom.pose.pose.position.x = pose[0]
+        odom.pose.pose.position.y = pose[1]
+        odom.pose.pose.orientation = Utils.angle_to_quaternion(pose[2])
+        cov_mat = np.cov(self.particles, rowvar=False, ddof=0, aweights=self.weights).flatten()
+        odom.pose.covariance[:cov_mat.shape[0]] = cov_mat
+        odom.twist.twist.linear.x = self.current_speed
+        self.odom_pub.publish(odom)
 
     def visualize(self):
         '''
@@ -318,13 +361,13 @@ class ParticleFiler(Node):
         # publish the given angels and ranges as a laser scan message
         ls = LaserScan()
         ls.header.stamp = self.last_stamp
-        ls.header.frame_id = '/laser'
-        ls.angle_min = np.min(angles)
-        ls.angle_max = np.max(angles)
-        ls.angle_increment = np.abs(angles[0] - angles[1])
-        ls.range_min = 0
-        ls.range_max = np.max(ranges)
-        ls.ranges = ranges
+        ls.header.frame_id = 'laser'
+        ls.angle_min = float(np.min(angles))
+        ls.angle_max = float(np.max(angles))
+        ls.angle_increment = float(np.abs(angles[0] - angles[1]))
+        ls.range_min = 0.0
+        ls.range_max = float(np.max(ranges))
+        ls.ranges = [float(r) for r in ranges]
         self.pub_fake_scan.publish(ls)
 
     def lidarCB(self, msg):
@@ -644,7 +687,15 @@ class ParticleFiler(Node):
     
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        # x and y can be averaged linearly
+        cos_mean = np.dot(np.cos(self.particles[:, 2]), self.weights)
+        sin_mean = np.dot(np.sin(self.particles[:, 2]), self.weights)
+        theta_mean = np.arctan2(sin_mean, cos_mean)
+        return np.array([
+            np.dot(self.particles[:, 0], self.weights),
+            np.dot(self.particles[:, 1], self.weights),
+            theta_mean
+        ])
 
     def update(self):
         '''

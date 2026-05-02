@@ -60,31 +60,36 @@ class ParticleFiler(Node):
     This class implements Monte Carlo Localization based on odometry and a laser scanner.
     '''
 
+    DEFAULT_PARAMETERS = {
+        'angle_step': 18,
+        'max_particles': 4000,
+        'max_viz_particles': 60,
+        'squash_factor': 2.2,
+        'max_range': 10.0,
+        'theta_discretization': 112,
+        'range_method': 'cddt',
+        'rangelib_variant': 2,
+        'fine_timing': False,
+        'publish_odom': True,
+        'viz': True,
+        'z_short': 0.01,
+        'z_max': 0.07,
+        'z_rand': 0.12,
+        'z_hit': 0.75,
+        'sigma_hit': 8.0,
+        'motion_dispersion_x': 0.05,
+        'motion_dispersion_y': 0.025,
+        'motion_dispersion_theta': 0.25,
+        'scan_topic': '/scan',
+        'odometry_topic': '/odom',
+    }
+
     def __init__(self):
         super().__init__('particle_filter')
 
         # declare parameters
-        self.declare_parameter('angle_step')
-        self.declare_parameter('max_particles')
-        self.declare_parameter('max_viz_particles')
-        self.declare_parameter('squash_factor')
-        self.declare_parameter('max_range')
-        self.declare_parameter('theta_discretization')
-        self.declare_parameter('range_method')
-        self.declare_parameter('rangelib_variant')
-        self.declare_parameter('fine_timing')
-        self.declare_parameter('publish_odom')
-        self.declare_parameter('viz')
-        self.declare_parameter('z_short')
-        self.declare_parameter('z_max')
-        self.declare_parameter('z_rand')
-        self.declare_parameter('z_hit')
-        self.declare_parameter('sigma_hit')
-        self.declare_parameter('motion_dispersion_x')
-        self.declare_parameter('motion_dispersion_y')
-        self.declare_parameter('motion_dispersion_theta')
-        self.declare_parameter('scan_topic')
-        self.declare_parameter('odometry_topic')
+        for name, default in self.DEFAULT_PARAMETERS.items():
+            self.declare_parameter(name, default)
 
         # parameters
         self.ANGLE_STEP           = self.get_parameter('angle_step').value
@@ -407,7 +412,8 @@ class ParticleFiler(Node):
             delta = np.array([position - self.last_pose[0:2]]).transpose()
             local_delta = (rot*delta).transpose()
             
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            delta_theta = Utils.wrap_angle(orientation - self.last_pose[2])
+            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], delta_theta])
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
@@ -437,7 +443,10 @@ class ParticleFiler(Node):
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
         self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
-        self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+        self.particles[:,2] = Utils.wrap_angle(
+            Utils.quaternion_to_angle(pose.orientation) +
+            np.random.normal(loc=0.0, scale=0.4, size=self.MAX_PARTICLES)
+        )
         self.state_lock.release()
 
     def initialize_global(self):
@@ -453,7 +462,7 @@ class ParticleFiler(Node):
         permissible_states = np.zeros((self.MAX_PARTICLES,3))
         permissible_states[:,0] = permissible_y[indices]
         permissible_states[:,1] = permissible_x[indices]
-        permissible_states[:,2] = np.random.random(self.MAX_PARTICLES) * np.pi * 2.0
+        permissible_states[:,2] = np.random.random(self.MAX_PARTICLES) * np.pi * 2.0 - np.pi
 
         Utils.map_to_world(permissible_states, self.map_info)
         self.particles = permissible_states
@@ -539,6 +548,7 @@ class ParticleFiler(Node):
         proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
         proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
         proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+        proposal_dist[:,2] = Utils.wrap_angle(proposal_dist[:,2])
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -673,7 +683,12 @@ class ParticleFiler(Node):
             t_sensor = time.time()
 
         # normalize importance weights
-        self.weights /= np.sum(self.weights)
+        total_weight = np.sum(self.weights)
+        if not np.isfinite(total_weight) or total_weight <= 0.0:
+            self.get_logger().warning('Particle weights became invalid; resetting to uniform weights')
+            self.weights.fill(1.0 / float(self.MAX_PARTICLES))
+        else:
+            self.weights /= total_weight
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
             t_total = (t_norm - t)/100.0
@@ -758,8 +773,17 @@ class ParticleFiler(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    pf = ParticleFiler()
-    rclpy.spin(pf)
+    pf = None
+    try:
+        pf = ParticleFiler()
+        rclpy.spin(pf)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if pf is not None:
+            pf.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

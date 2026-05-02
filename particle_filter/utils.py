@@ -67,6 +67,10 @@ def quaternion_to_angle(q):
     roll, pitch, yaw = tf_transformations.euler_from_quaternion((x, y, z, w))
     return yaw
 
+def wrap_angle(angle):
+    """Wrap an angle or array of angles to [-pi, pi)."""
+    return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
 def rotation_matrix(theta):
     ''' Creates a rotation matrix for the given angle in radians '''
     c, s = np.cos(theta), np.sin(theta)
